@@ -1,5 +1,11 @@
 # @adonis-agora/resilience
 
+## 1.0.2
+
+### Patch Changes
+
+- fix(deps): update dependency @adonis-agora/filter to v1.0.1 ([#203](https://github.com/DavideCarvalho/adonis-agora-resilience/issues/203))
+
 ## 1.0.1
 
 ### Patch Changes
