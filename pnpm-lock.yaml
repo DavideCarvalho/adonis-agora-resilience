@@ -250,11 +250,11 @@ importers:
         specifier: 13.2.0
         version: 13.2.0
       ioredis:
-        specifier: 6.1.0
-        version: 6.1.0(supports-color@10.2.2)
+        specifier: 6.1.1
+        version: 6.1.1(supports-color@10.2.2)
       ioredis-mock:
         specifier: 8.13.1
-        version: 8.13.1(@types/ioredis-mock@8.2.8(ioredis@6.1.0(supports-color@10.2.2)))(ioredis@6.1.0(supports-color@10.2.2))
+        version: 8.13.1(@types/ioredis-mock@8.2.8(ioredis@6.1.1(supports-color@10.2.2)))(ioredis@6.1.1(supports-color@10.2.2))
       luxon:
         specifier: 3.7.2
         version: 3.7.2
@@ -1719,8 +1719,8 @@ packages:
       '@types/ioredis-mock': ^8
       ioredis: ^5
 
-  ioredis@6.1.0:
-    resolution: {integrity: sha512-0ooWUoxEiWEcCA0FFBsmCnYHnjiFgWPQwA144NxpQzLIVkW20JUjAoKtMg+7spFn+6OAI68XwpcLcGKW5xe4UA==}
+  ioredis@6.1.1:
+    resolution: {integrity: sha512-aLLXoW/hhTysX3B2DFhVRZSaJ2J58xWDh7Z96Eyvph8sYQI7TBTzQ2emR7dqdHO+2+JpfVJut5zaXHYFJQRhVQ==}
     engines: {node: '>=20.0.0'}
 
   ipaddr.js@1.9.1:
@@ -2910,7 +2910,7 @@ snapshots:
       '@adonisjs/core': 7.7.2(@adonisjs/assembler@8.6.2(typescript@7.0.2))(@vinejs/vine@4.4.0)(supports-color@10.2.2)(youch@4.1.1)
       '@poppinss/utils': 7.1.2
       emittery: 1.2.1
-      ioredis: 6.1.0(supports-color@10.2.2)
+      ioredis: 6.1.1(supports-color@10.2.2)
     transitivePeerDependencies:
       - supports-color
 
@@ -3490,9 +3490,9 @@ snapshots:
 
   '@types/he@1.2.3': {}
 
-  '@types/ioredis-mock@8.2.8(ioredis@6.1.0(supports-color@10.2.2))':
+  '@types/ioredis-mock@8.2.8(ioredis@6.1.1(supports-color@10.2.2))':
     dependencies:
-      ioredis: 6.1.0(supports-color@10.2.2)
+      ioredis: 6.1.1(supports-color@10.2.2)
 
   '@types/node@26.6.11':
     dependencies:
@@ -3943,17 +3943,17 @@ snapshots:
 
   interpret@2.2.0: {}
 
-  ioredis-mock@8.13.1(@types/ioredis-mock@8.2.8(ioredis@6.1.0(supports-color@10.2.2)))(ioredis@6.1.0(supports-color@10.2.2)):
+  ioredis-mock@8.13.1(@types/ioredis-mock@8.2.8(ioredis@6.1.1(supports-color@10.2.2)))(ioredis@6.1.1(supports-color@10.2.2)):
     dependencies:
       '@ioredis/as-callback': 3.0.0
       '@ioredis/commands': 1.11.0
-      '@types/ioredis-mock': 8.2.8(ioredis@6.1.0(supports-color@10.2.2))
+      '@types/ioredis-mock': 8.2.8(ioredis@6.1.1(supports-color@10.2.2))
       fengari: 0.1.5
       fengari-interop: 0.1.4(fengari@0.1.5)
-      ioredis: 6.1.0(supports-color@10.2.2)
+      ioredis: 6.1.1(supports-color@10.2.2)
       semver: 7.8.6
 
-  ioredis@6.1.0(supports-color@10.2.2):
+  ioredis@6.1.1(supports-color@10.2.2):
     dependencies:
       '@ioredis/commands': 2.4.0
       debug: 4.4.3(supports-color@10.2.2)
