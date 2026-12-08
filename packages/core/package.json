@@ -110,7 +110,7 @@
     "@adonisjs/core": "7.7.2",
     "@adonisjs/lucid": "22.5.1",
     "@adonisjs/redis": "11.0.0",
-    "@tanstack/intent": "0.5.6",
+    "@tanstack/intent": "0.5.7",
     "@types/node": "26.6.11",
     "@vinejs/vine": "4.4.0",
     "better-sqlite3": "13.2.0",
