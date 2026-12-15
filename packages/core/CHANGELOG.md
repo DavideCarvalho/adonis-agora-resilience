@@ -1,5 +1,11 @@
 # @adonis-agora/resilience
 
+## 1.0.3
+
+### Patch Changes
+
+- [#241](https://github.com/DavideCarvalho/adonis-agora-resilience/pull/241) [`c3760c7`](https://github.com/DavideCarvalho/adonis-agora-resilience/commit/c3760c7bf9001a21139c511d4e61345f700aaaed) Thanks [@DavideCarvalho](https://github.com/DavideCarvalho)! - chore(deps): refresh dependency versions within patch/minor ranges.
+
 ## 1.0.2
 
 ### Patch Changes
