@@ -114,7 +114,7 @@
     "@types/node": "26.6.12",
     "@vinejs/vine": "4.4.0",
     "better-sqlite3": "13.2.0",
-    "ioredis": "6.1.1",
+    "ioredis": "6.2.0",
     "ioredis-mock": "8.13.1",
     "luxon": "3.7.2",
     "mysql2": "3.24.6",
