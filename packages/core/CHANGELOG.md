@@ -1,5 +1,11 @@
 # @adonis-agora/resilience
 
+## 1.1.0
+
+### Minor Changes
+
+- [#250](https://github.com/DavideCarvalho/adonis-agora-resilience/pull/250) [`df7cbd2`](https://github.com/DavideCarvalho/adonis-agora-resilience/commit/df7cbd24597b5bc3d6f35aa2dfaa0d6546d880d1) Thanks [@DavideCarvalho](https://github.com/DavideCarvalho)! - Support `configProvider` resolution and live config reload on the main singleton (`reload(nextConfig?)`), with validation, atomic swap, rollback to the previous config on failure, and boot-only field guards.
+
 ## 1.0.3
 
 ### Patch Changes
