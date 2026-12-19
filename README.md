@@ -84,6 +84,63 @@ Events publish on `agora:resilience:*` via `@adonis-agora/diagnostics` when inst
 watcher records every circuit open / failover / retry with `traceId` correlation.
 Per-tenant circuit keys read the tenant from `@adonis-agora/context` when present.
 
+## Live config reload (no redeploy)
+
+`config/resilience.ts` can stay a plain `defineConfig({...})` object, or export a `configProvider`
+from `@adonisjs/core` so its values come from a config server / `@adonis-agora/config` and are
+resolved again on every reload:
+
+```ts
+// config/resilience.ts
+import { configProvider } from '@adonisjs/core'
+import { defineConfig, stores } from '@adonis-agora/resilience'
+
+export default configProvider.create(async () =>
+  defineConfig({
+    default: 'memory',
+    stores: {
+      memory: stores.memory(),
+    },
+    policies: {
+      payments: () =>
+        circuitBreaker({ key: 'payments', threshold: 5, cooldownMs: 30_000 }),
+    },
+  }),
+)
+```
+
+The `services/main` singleton exposes `resilience.reload(nextConfig?)`. Without arguments it
+re-resolves the stored source (a `configProvider` runs again, a plain config object is re-read),
+runs `defineConfig` and the library's checks, builds the next stores before swapping atomically,
+and keeps the same `ResilienceService` instance. With an argument it validates and applies that
+config directly. If resolution, validation or a store factory throws, the promise rejects and the
+previous configuration keeps serving. Reload covers the config-dependent pieces: `default`
+selection, `stores` (unchanged store providers reuse the built instance, including a recreated
+`stores.memory()`/`lucid()`/`redis()` with the same options, so circuit/bulkhead/rate-limit state
+is preserved; changed stores are rebuilt and their old keys are dropped from listings), an explicit
+`store`, `policies`, `emit`, `executedEvents` and `eventEmitter`. Recent event history is kept.
+
+Wire the config server's change events where the app starts:
+
+```ts
+import config from '@adonis-agora/config/services/main'
+import resilience from '@adonis-agora/resilience/services/main'
+
+config.onChange('resilience.*', () => {
+  void resilience.reload().catch((error) => {
+    logger.warn({ err: error }, 'invalid resilience config; keeping the previous one')
+  })
+})
+```
+
+Caveats: `telescope` (its extension registration) and `devTools` (the MCP tools registration) are
+boot-only wiring — changing them on reload is refused with a restart-required error and the
+previous config stays active. A replaced store's existing circuit/bulkhead/rate-limit state is not
+migrated to the new instance (stores have no `close()`; old instances are dropped once in-flight
+calls finish on the objects they started with). New named-policy calls see the new config
+immediately. A service constructed by hand (not through the provider) has no config source and
+`reload()` throws a clear error.
+
 ## Circuit stores
 
 The circuit store is selected in `config/resilience.ts` with the `stores` factory.

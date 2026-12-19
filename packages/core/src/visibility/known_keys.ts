@@ -73,4 +73,16 @@ export class KnownKeys {
   size(kind: StatefulKind): number {
     return this.#byKind.get(kind)?.size ?? 0;
   }
+
+  /**
+   * Drop every entry a store holds. Used when a config reload replaces that store instance, so
+   * listings do not keep pointing at the discarded store.
+   */
+  forgetStore(store: unknown): void {
+    for (const map of this.#byKind.values()) {
+      for (const [id, entry] of map) {
+        if (entry.store === store) map.delete(id);
+      }
+    }
+  }
 }
