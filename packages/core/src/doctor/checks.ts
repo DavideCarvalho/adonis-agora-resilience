@@ -1,3 +1,4 @@
+import { configProvider } from '@adonisjs/core';
 import type { ApplicationService } from '@adonisjs/core/types';
 import { InMemoryResilienceStore } from '../breaker/in_memory_store.js';
 import { SqlResilienceStore } from '../breaker/sql.js';
@@ -12,8 +13,10 @@ import type { AgoraDoctorCheck, AgoraDoctorResult } from './agora_doctor.js';
 
 const DOCS = 'https://davidecarvalho.github.io/agora/docs/resilience';
 
-function configOf(app: ApplicationService): ResilienceConfig {
-  return app.config.get<ResilienceConfig>('resilience', {});
+async function configOf(app: ApplicationService): Promise<ResilienceConfig> {
+  const raw = app.config.get<unknown>('resilience', {});
+  const resolved = await configProvider.resolve<ResilienceConfig>(app, raw);
+  return (resolved ?? raw ?? {}) as ResilienceConfig;
 }
 
 /** `memory`, `lucid`, `redis`, `custom` or `instance` (an explicit `store`). */
@@ -91,8 +94,8 @@ export function resilienceDoctorChecks(): AgoraDoctorCheck[] {
       id: 'resilience.store',
       lib: 'resilience',
       title: 'Circuit store',
-      run(app): AgoraDoctorResult {
-        const config = configOf(app);
+      async run(app): Promise<AgoraDoctorResult> {
+        const config = await configOf(app);
         const kind = defaultStoreKind(config);
         if (kind === 'missing') {
           return {
@@ -118,8 +121,8 @@ export function resilienceDoctorChecks(): AgoraDoctorCheck[] {
       id: 'resilience.policies',
       lib: 'resilience',
       title: 'Named policies build',
-      run(app): AgoraDoctorResult[] {
-        const built = buildPolicies(configOf(app));
+      async run(app): Promise<AgoraDoctorResult[]> {
+        const built = buildPolicies(await configOf(app));
         if (built.length === 0) return [{ status: 'skip', message: 'no named policies' }];
         const failed = built.filter((b) => b.error !== undefined);
         if (failed.length === 0) {
@@ -137,8 +140,8 @@ export function resilienceDoctorChecks(): AgoraDoctorCheck[] {
       id: 'resilience.limits-scope',
       lib: 'resilience',
       title: 'Bulkheads and rate limiters are shared',
-      run(app): AgoraDoctorResult {
-        const config = configOf(app);
+      async run(app): Promise<AgoraDoctorResult> {
+        const config = await configOf(app);
         const limited = buildPolicies(config).filter((b) =>
           b.kinds?.some((k) => k.startsWith('bulkhead(') || k.startsWith('rate-limiter(')),
         );

@@ -3,6 +3,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { configProvider } from '@adonisjs/core';
 import { Container } from '@adonisjs/core/container';
 import { AceFactory } from '@adonisjs/core/factories/core/ace';
 import type { ApplicationService } from '@adonisjs/core/types';
@@ -120,6 +121,17 @@ describe('resilience checks', () => {
     expect((await results({ default: 'nope', stores: {} }))['resilience.store']).toMatchObject({
       status: 'error',
     });
+  });
+
+  it('resolves a configProvider before inspecting the config', async () => {
+    const provider = configProvider.create(async () => ({
+      default: 'nope',
+      stores: {},
+      policies: { p: () => retry({ attempts: 2 }) },
+    }));
+    const out = await results(provider as never);
+    expect(out['resilience.store']).toMatchObject({ status: 'error' });
+    expect(out['resilience.policies']).toMatchObject({ status: 'ok' });
   });
 
   it('resilience.policies reports each factory that throws, including an unknown store name', async () => {

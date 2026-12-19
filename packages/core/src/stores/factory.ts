@@ -28,6 +28,77 @@ export interface StoreContext {
 export type StoreProvider = (ctx: StoreContext) => Promise<ResilienceStore>;
 
 const KIND = Symbol.for('@agora/resilience:store-kind');
+const DESCRIPTOR = Symbol.for('@adonis-agora/resilience:store-descriptor');
+
+/** Identity for non-plain objects/functions so recreated option objects compare structurally. */
+const objectIds = new WeakMap<object, number>();
+let nextObjectId = 1;
+function identityOf(value: object): string {
+  let id = objectIds.get(value);
+  if (id === undefined) {
+    id = nextObjectId++;
+    objectIds.set(value, id);
+  }
+  return String(id);
+}
+
+function stableValue(value: unknown, seen: Map<object, number>): string {
+  if (value === null) return 'null';
+  const kind = typeof value;
+  if (kind === 'undefined') return 'undefined';
+  if (kind === 'string') return JSON.stringify(value);
+  if (kind === 'number' || kind === 'boolean' || kind === 'bigint') return String(value);
+  if (kind === 'symbol') return `sym:${String(value)}`;
+  if (kind === 'function') return `fn:${identityOf(value as object)}`;
+  const obj = value as object;
+  if (seen.has(obj)) return `ref:${seen.get(obj)}`;
+  if (Array.isArray(obj)) {
+    seen.set(obj, seen.size);
+    return `[${obj.map((item) => stableValue(item, seen)).join(',')}]`;
+  }
+  const proto = Object.getPrototypeOf(obj);
+  if (proto === Object.prototype || proto === null) {
+    seen.set(obj, seen.size);
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${stableValue(record[key], seen)}`)
+      .join(',')}}`;
+  }
+  return `obj:${identityOf(obj)}`;
+}
+
+/** Stable fingerprint of a built-in store's config, so a reload can tell a recreated factory apart. */
+function storeConfigKey(config: unknown): string {
+  return stableValue(config, new Map());
+}
+
+function tagProvider<T extends StoreProvider>(provider: T, descriptor: string): T {
+  Object.defineProperty(provider, DESCRIPTOR, {
+    value: descriptor,
+    enumerable: false,
+    configurable: true,
+  });
+  return provider;
+}
+
+function descriptorOf(provider: unknown): string | undefined {
+  if (typeof provider !== 'function') return undefined;
+  const value = (provider as unknown as Record<PropertyKey, unknown>)[DESCRIPTOR];
+  return typeof value === 'string' ? value : undefined;
+}
+
+/**
+ * Whether two store providers describe the same store config, so a reload can keep the built
+ * instance. Reference equality for custom providers; the built-in factories also compare
+ * structurally (a configProvider recreates `stores.memory()` etc. on every resolution).
+ */
+export function sameStoreProvider(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a !== 'function' || typeof b !== 'function') return false;
+  const left = descriptorOf(a);
+  return left !== undefined && left === descriptorOf(b);
+}
 
 /** The built-in kind of a configured store (`memory`, `lucid`, `redis`), or undefined for a custom one. */
 export function storeProviderKind(provider: unknown): 'memory' | 'lucid' | 'redis' | undefined {
@@ -104,10 +175,11 @@ async function resolveService<T>(ctx: StoreContext, binding: string, method: str
 export const stores = {
   /** In-process circuit store — single process, no peer dependency. */
   memory(config: MemoryStoreConfig = {}): StoreProvider {
-    return kind(async () => {
+    const provider = kind(async () => {
       const { clock, ...opts } = config;
       return new InMemoryResilienceStore(clock, opts);
     }, 'memory');
+    return tagProvider(provider, `memory:${storeConfigKey(config)}`);
   },
 
   /** SQL circuit store backed by `@adonisjs/lucid` (Postgres / MySQL / SQLite). */
@@ -123,7 +195,10 @@ export const stores = {
       const client = (connection ? db.connection(connection) : db) as unknown as LucidDatabase;
       return lucidResilienceStore(client, opts);
     }, 'lucid');
-    return describeStore(provider, { kind: 'lucid', connection: config.connection });
+    return describeStore(tagProvider(provider, `lucid:${storeConfigKey(config)}`), {
+      kind: 'lucid',
+      connection: config.connection,
+    });
   },
 
   /** Distributed circuit store backed by `@adonisjs/redis` / `ioredis`. */
@@ -141,6 +216,9 @@ export const stores = {
       const client = (conn as { ioConnection: RedisLike }).ioConnection;
       return redisResilienceStore(client, opts);
     }, 'redis');
-    return describeStore(provider, { kind: 'redis', connection: config.connection });
+    return describeStore(tagProvider(provider, `redis:${storeConfigKey(config)}`), {
+      kind: 'redis',
+      connection: config.connection,
+    });
   },
 };

@@ -18,6 +18,44 @@ await policy.execute(() => doWork())
 
 See the [repository README](https://github.com/DavideCarvalho/adonis-resilience).
 
+## Live config reload
+
+`config/resilience.ts` may stay a plain `defineConfig({...})` object or export a `configProvider`
+from `@adonisjs/core`:
+
+```ts
+import { configProvider } from '@adonisjs/core'
+import { defineConfig, stores } from '@adonis-agora/resilience'
+
+export default configProvider.create(async () =>
+  defineConfig({
+    default: 'memory',
+    stores: { memory: stores.memory() },
+  }),
+)
+```
+
+`resilience.reload()` from `@adonis-agora/resilience/services/main` re-resolves that source,
+validates and rebuilds the config-dependent pieces, then swaps them in place on the same
+`ResilienceService` instance; `resilience.reload(nextConfig)` applies a config directly. An invalid
+config or failing store factory throws and the previous config keeps serving.
+
+```ts
+import config from '@adonis-agora/config/services/main'
+import resilience from '@adonis-agora/resilience/services/main'
+
+config.onChange('resilience.*', () => {
+  void resilience.reload().catch((error) => {
+    logger.warn({ err: error }, 'invalid resilience config; keeping the previous one')
+  })
+})
+```
+
+Reload covers `default`, `stores` (unchanged providers reuse the built store, preserving circuit
+state; changed stores are rebuilt), `store`, `policies`, `emit`, `executedEvents` and
+`eventEmitter`. Boot-only `telescope` and `devTools` changes are rejected with a restart-required
+error. Replaced stores start fresh — their old state is not migrated.
+
 ## License
 
 MIT © Davi Carvalho

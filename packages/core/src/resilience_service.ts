@@ -2,6 +2,7 @@ import { type CursorPageResponse, cursorPage } from '@adonis-agora/filter';
 import { InMemoryResilienceStore } from './breaker/in_memory_store.js';
 import type { ResilienceStore } from './breaker/store.js';
 import type { CircuitSnapshot, CircuitStatus } from './breaker/types.js';
+import type { ResilienceConfig } from './define_config.js';
 import { describePolicy } from './describe.js';
 import {
   combineSinks,
@@ -67,6 +68,34 @@ export interface ResilienceServiceOptions {
   eventEmitter?: EventEmitterLike;
   /** Where manual circuit resets are logged. The provider passes the app logger. */
   logger?: ResilienceLogger;
+  /**
+   * Provider-supplied hooks used by {@link ResilienceService.reload}: re-resolve the config source
+   * and rebuild the config-dependent pieces before swapping. A hand-built service has none.
+   *
+   * @internal
+   */
+  configHooks?: ResilienceConfigHooks;
+}
+
+/** The config-dependent options of a {@link ResilienceService}, rebuilt on reload. */
+export type ResilienceConfigOptions = Omit<ResilienceServiceOptions, 'logger' | 'configHooks'>;
+
+/**
+ * How the provider-bound service re-resolves its config and rebuilds the config-dependent parts on
+ * {@link ResilienceService.reload}.
+ *
+ * @internal
+ */
+export interface ResilienceConfigHooks {
+  /**
+   * No input: re-resolve the stored config source (`config/resilience.ts`, including a
+   * `configProvider`) and validate the boot-only fields. With an input: validate that config.
+   */
+  resolve: (input?: unknown) => Promise<ResilienceConfig>;
+  /** Build fresh config-dependent options for a validated config (reusing unaffected stores). */
+  build: (config: ResilienceConfig) => Promise<ResilienceConfigOptions>;
+  /** Commit the provider's own bookkeeping after the service swapped to `config`. */
+  applied?: (config: ResilienceConfig, options: ResilienceConfigOptions) => void;
 }
 
 /** Where a circuit's state lives: shared by every process, or held by this process only. */
@@ -181,11 +210,15 @@ const STATUS_ORDER: Record<CircuitStatus, number> = { open: 0, 'half-open': 1, c
  * failover, per-circuit inspection/reset, and what this process knows about its policies.
  */
 export class ResilienceService {
-  readonly sink: EventSink;
-  readonly store: ResilienceStore;
-  private readonly stores: Record<string, ResilienceStore>;
-  private readonly policies: Record<string, () => Policy>;
-  private readonly executedEvents: boolean;
+  #sink!: EventSink;
+  #store!: ResilienceStore;
+  #stores!: Record<string, ResilienceStore>;
+  #policies!: Record<string, () => Policy>;
+  #executedEvents!: boolean;
+  #configHooks: ResilienceConfigHooks | undefined;
+  #implicitStore: ResilienceStore | undefined;
+  #defaultSource: 'explicit' | 'named' | 'implicit' = 'implicit';
+  #reloadQueue: Promise<void> = Promise.resolve();
   private readonly logger: ResilienceLogger | undefined;
   /** @internal the keys stateful policies touched in this process. */
   readonly known = new KnownKeys(1000);
@@ -193,26 +226,123 @@ export class ResilienceService {
   private descriptions?: PolicyDescription[];
 
   constructor(options: ResilienceServiceOptions = {}) {
-    this.stores = options.stores ?? {};
-    this.store =
-      options.store ??
-      (options.defaultStore ? this.requireStore(options.defaultStore) : undefined) ??
-      new InMemoryResilienceStore();
+    const { configHooks, logger, ...configOptions } = options;
+    this.#configHooks = configHooks;
+    this.logger = logger;
+    this.#applyOptions(configOptions, true);
+  }
+
+  /** The current config-dependent event sink. */
+  get sink(): EventSink {
+    return this.#sink;
+  }
+
+  /** The current default circuit-breaker store. */
+  get store(): ResilienceStore {
+    return this.#store;
+  }
+
+  /**
+   * Reload the resilience configuration in place, keeping this same {@link ResilienceService}
+   * instance (the `@adonis-agora/resilience/services/main` singleton and anything holding it keep
+   * working).
+   *
+   * - Without arguments: re-resolves the stored source — `config/resilience.ts`, including a
+   *   `configProvider` that pulls values from a config server / `@adonis-agora/config`.
+   * - With a config: validates and applies that config directly.
+   *
+   * The next config goes through the library's own `defineConfig` and checks, and the
+   * config-dependent pieces are built BEFORE anything is swapped: the configured stores
+   * (`config.stores`, reusing unchanged instances), `default`, an explicit `store`, `policies`,
+   * `emit`, `executedEvents` and `eventEmitter`. If resolving, validating or building a store
+   * throws, this rejects and the previous configuration keeps serving untouched. New calls see the
+   * new config; operations already in flight keep using the objects they started with.
+   *
+   * Boot-time wiring in the provider is NOT changed by a reload: `telescope` (the extension
+   * registration) and `devTools` (the MCP tools registration) are refused when changed; restart the
+   * app to apply them. A replaced store's circuit/bulkhead/rate-limit state starts fresh (old store
+   * instances have no `close()` and are dropped); an unchanged store instance is kept, so its state
+   * is preserved.
+   *
+   * ```ts
+   * import resilience from '@adonis-agora/resilience/services/main'
+   * await resilience.reload()
+   * ```
+   */
+  async reload(nextConfig?: ResilienceConfig): Promise<ResilienceConfig> {
+    const run = this.#reloadQueue.then(() => this.#performReload(nextConfig));
+    this.#reloadQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  async #performReload(nextConfig?: ResilienceConfig): Promise<ResilienceConfig> {
+    const hooks = this.#configHooks;
+    if (!hooks) {
+      throw new Error(
+        '[@adonis-agora/resilience] reload() is only available on the ResilienceService built by ResilienceProvider; construct the service through the provider (config/resilience.ts) to reload it',
+      );
+    }
+    const config = await hooks.resolve(nextConfig);
+    const options = await hooks.build(config);
+    this.#applyOptions(options, false);
+    hooks.applied?.(config, options);
+    return config;
+  }
+
+  #applyOptions(options: ResilienceConfigOptions, initial: boolean): void {
+    const nextStores = options.stores ?? {};
+    const defaultStoreName = options.defaultStore;
+    let nextStore: ResilienceStore;
+    let nextSource: 'explicit' | 'named' | 'implicit';
+    if (options.store !== undefined) {
+      nextStore = options.store;
+      nextSource = 'explicit';
+    } else if (defaultStoreName) {
+      const named = nextStores[defaultStoreName];
+      if (!named) throw new Error(`Unknown resilience store "${defaultStoreName}".`);
+      nextStore = named;
+      nextSource = 'named';
+    } else {
+      nextSource = 'implicit';
+      nextStore =
+        !initial && this.#defaultSource === 'implicit' && this.#implicitStore
+          ? this.#implicitStore
+          : new InMemoryResilienceStore();
+      this.#implicitStore = nextStore;
+    }
+
+    const nextPolicies = options.policies ?? {};
+    const nextExecutedEvents = options.executedEvents === true;
     const base = options.emit === false ? noopSink : diagnosticsSink();
-    this.sink = combineSinks(
+    const nextSink = combineSinks(
       (event) => this.remember(event),
       base,
       options.eventEmitter ? eventEmitterSink(options.eventEmitter) : noopSink,
     );
-    this.policies = options.policies ?? {};
-    this.executedEvents = options.executedEvents === true;
-    this.logger = options.logger;
+
+    if (!initial) {
+      const nextAll = [...new Set([...Object.values(nextStores), nextStore])];
+      for (const previous of this.allStores()) {
+        if (!nextAll.includes(previous)) this.known.forgetStore(previous);
+      }
+    }
+
+    this.#stores = nextStores;
+    this.#store = nextStore;
+    this.#defaultSource = nextSource;
+    this.#policies = nextPolicies;
+    this.#executedEvents = nextExecutedEvents;
+    this.#sink = nextSink;
+    delete this.descriptions;
   }
 
   /** Run `op` through a named policy or an ad-hoc {@link Policy}. */
   execute<T>(policy: string | Policy, op: Operation<T>): Promise<T> {
     if (typeof policy !== 'string') return policy.execute(op);
-    const factory = this.policies[policy];
+    const factory = this.#policies[policy];
     if (!factory) throw new Error(`Unknown resilience policy "${policy}".`);
     return this.executeNamed(policy, factory, op);
   }
@@ -223,8 +353,9 @@ export class ResilienceService {
    */
   failover<TTarget, R>(opts: FailoverOptions<TTarget, R>): Promise<R> {
     const policy = currentPolicy();
+    const currentSink = this.#sink;
     const service: EventSink =
-      policy === undefined ? this.sink : (event) => this.sink({ ...event, policy });
+      policy === undefined ? currentSink : (event) => currentSink({ ...event, policy });
     const own = opts.onEvent;
     const onEvent: EventSink =
       own === undefined
@@ -242,12 +373,12 @@ export class ResilienceService {
    * `circuitBreaker({ store: resilience.circuitStore('redis') })`.
    */
   circuitStore(name?: string): ResilienceStore {
-    return name ? this.requireStore(name) : this.store;
+    return name ? this.requireStore(name) : this.#store;
   }
 
   /** The names of the configured stores. */
   storeNames(): string[] {
-    return Object.keys(this.stores);
+    return Object.keys(this.#stores);
   }
 
   /** Inspect or reset a single circuit by key, on the default store (or the named one). */
@@ -280,7 +411,7 @@ export class ResilienceService {
     };
     const policy = this.known.get('circuit', key, store)?.policy;
     if (policy !== undefined) event.policy = policy;
-    this.sink(event);
+    this.#sink(event);
     this.logger?.info(
       {
         resilience: 'circuit-reset',
@@ -330,6 +461,7 @@ export class ResilienceService {
     }
     for (const known of this.known.list('circuit')) {
       const store = known.store as ResilienceStore;
+      if (!targets.includes(store)) continue;
       if (query.store && store !== targets[0]) continue;
       add(store, known.key);
     }
@@ -404,7 +536,7 @@ export class ResilienceService {
 
   /** The names under `policies` in config. */
   policyNames(): string[] {
-    return Object.keys(this.policies);
+    return Object.keys(this.#policies);
   }
 
   /**
@@ -415,7 +547,7 @@ export class ResilienceService {
     if (this.descriptions) return this.descriptions;
     const out: PolicyDescription[] = [];
     let failed = false;
-    for (const [name, factory] of Object.entries(this.policies)) {
+    for (const [name, factory] of Object.entries(this.#policies)) {
       try {
         const { observe: _observe, ...context } = this.ambientFor(name, noopSink);
         const policy = withAmbient(context, factory);
@@ -439,10 +571,10 @@ export class ResilienceService {
 
   /** The store's name from config, `'(default)'` for an unnamed default store, else `'(custom)'`. */
   storeName(store: unknown): string {
-    for (const [name, candidate] of Object.entries(this.stores)) {
+    for (const [name, candidate] of Object.entries(this.#stores)) {
       if (candidate === store) return name;
     }
-    return store === this.store ? DEFAULT_STORE_LABEL : CUSTOM_STORE_LABEL;
+    return store === this.#store ? DEFAULT_STORE_LABEL : CUSTOM_STORE_LABEL;
   }
 
   /** `process` when the state lives in this process only (the in-memory store). */
@@ -463,17 +595,19 @@ export class ResilienceService {
 
   private async executeNamed<T>(name: string, factory: () => Policy, op: Operation<T>): Promise<T> {
     let retries = 0;
+    const currentSink = this.#sink;
     const sink: EventSink = (event) => {
       if (event.type === 'retry') retries += 1;
-      this.sink(event.policy === undefined ? { ...event, policy: name } : event);
+      currentSink(event.policy === undefined ? { ...event, policy: name } : event);
     };
     const policy = withAmbient(this.ambientFor(name, sink), factory);
     const run = () => runInPolicy(name, () => policy.execute(op));
-    if (!this.executedEvents) return run();
+    const executedEvents = this.#executedEvents;
+    if (!executedEvents) return run();
     const started = performance.now();
     try {
       const result = await run();
-      this.sink({
+      currentSink({
         type: 'executed',
         policy: name,
         ok: true,
@@ -482,7 +616,7 @@ export class ResilienceService {
       });
       return result;
     } catch (error) {
-      this.sink({
+      currentSink({
         type: 'executed',
         policy: name,
         ok: false,
@@ -544,6 +678,7 @@ export class ResilienceService {
       for (const key of keys) add(store, key);
     }
     for (const known of this.known.list(kind)) {
+      if (!targets.includes(known.store)) continue;
       if (query.store && known.store !== targets[0]) continue;
       add(known.store, known.key);
     }
@@ -597,8 +732,8 @@ export class ResilienceService {
 
   /** Every distinct store: the named ones, then the default when it is not one of them. */
   private allStores(): ResilienceStore[] {
-    const out = [...new Set(Object.values(this.stores))];
-    if (!out.includes(this.store)) out.push(this.store);
+    const out = [...new Set(Object.values(this.#stores))];
+    if (!out.includes(this.#store)) out.push(this.#store);
     return out;
   }
 
@@ -609,7 +744,7 @@ export class ResilienceService {
   }
 
   private requireStore(name: string): ResilienceStore {
-    const store = this.stores[name];
+    const store = this.#stores[name];
     if (!store) throw new Error(`Unknown resilience store "${name}".`);
     return store;
   }
