@@ -32,8 +32,14 @@ import {
 export interface RedisLike {
   defineCommand(name: string, definition: { numberOfKeys: number; lua: string }): void;
   hmget(key: string, ...fields: string[]): Promise<(string | null)[]>;
+  /** Optional: plain string read, used by the rate-limiter snapshot. */
+  get?(key: string): Promise<string | null>;
   /** Optional: a plain `ZREM`, used to release a bulkhead slot without a Lua round trip. */
   zrem?(key: string, ...members: string[]): Promise<number>;
+  /** Optional: plain `ZCOUNT`, used by the bulkhead snapshot. */
+  zcount?(key: string, min: string | number, max: string | number): Promise<number>;
+  /** Optional: plain `ZREMRANGEBYSCORE`, used to sweep expired bulkhead leases. */
+  zremrangebyscore?(key: string, min: string | number, max: string | number): Promise<number>;
   del(key: string): Promise<unknown>;
   /** Optional: `SCAN`, used to list keys. Without it the store cannot enumerate its keys. */
   scan?(cursor: string | number, ...args: (string | number)[]): Promise<[string, string[]]>;
@@ -126,6 +132,8 @@ export class RedisResilienceStore implements ResilienceStore, BulkheadStore, Rat
   private readonly ttlMs: number;
   /** In-process listeners woken when a bulkhead slot is released here (queued waiters). */
   private readonly releaseListeners = new Map<string, Set<() => void>>();
+  /** When each bulkhead key was last swept of expired leases (epoch ms). */
+  private readonly lastPrune = new Map<string, number>();
 
   constructor(redis: RedisLike, opts: RedisResilienceStoreOptions = {}) {
     this.redis = redis as WithCommands;
@@ -204,9 +212,20 @@ export class RedisResilienceStore implements ResilienceStore, BulkheadStore, Rat
 
   async acquireBulkhead(key: string, cfg: BulkheadConfig): Promise<BulkheadAdmission> {
     const leaseId = randomUUID();
+    const now = this.clock.now();
+    const fullKey = this.bulkheadPrefix + key;
+    // The acquire script only counts live leases (ZCOUNT); expired members are swept lazily, at
+    // most once per 30 s per key, so the steady state is 2 inner commands instead of 4.
+    if (typeof this.redis.zremrangebyscore === 'function') {
+      const last = this.lastPrune.get(fullKey);
+      if (last === undefined || now - last >= 30_000) {
+        this.lastPrune.set(fullKey, now);
+        await this.redis.zremrangebyscore(fullKey, '-inf', now);
+      }
+    }
     const [acquired, active] = await this.redis.rlBulkheadAcquire(
-      this.bulkheadPrefix + key,
-      this.clock.now(),
+      fullKey,
+      now,
       cfg.limit,
       cfg.leaseMs,
       leaseId,
@@ -243,11 +262,18 @@ export class RedisResilienceStore implements ResilienceStore, BulkheadStore, Rat
   }
 
   async bulkheadSnapshot(key: string): Promise<BulkheadSnapshot> {
-    const active = await this.redis.rlBulkheadCount(this.bulkheadPrefix + key, this.clock.now());
+    const fullKey = this.bulkheadPrefix + key;
+    if (typeof this.redis.zcount === 'function') {
+      return {
+        active: Number(await this.redis.zcount(fullKey, `(${this.clock.now()}`, '+inf')),
+      };
+    }
+    const active = await this.redis.rlBulkheadCount(fullKey, this.clock.now());
     return { active: Number(active) };
   }
 
   async resetBulkhead(key: string): Promise<void> {
+    this.lastPrune.delete(this.bulkheadPrefix + key);
     await this.redis.del(this.bulkheadPrefix + key);
     this.#notifyReleased(key);
   }
@@ -285,16 +311,23 @@ export class RedisResilienceStore implements ResilienceStore, BulkheadStore, Rat
   }
 
   async rateLimitSnapshot(key: string): Promise<RateLimitSnapshot> {
-    const [tokens, updatedAt, expiresAt] = await this.redis.hmget(
-      this.rateLimitPrefix + key,
-      'tokens',
-      'updatedAt',
-      'expiresAt',
-    );
     const now = this.clock.now();
-    if (tokens == null || updatedAt == null) return { now };
-    if (expiresAt != null && Number(expiresAt) <= now) return { now };
-    return { tokens: Number(tokens), updatedAt: Number(updatedAt), now };
+    if (typeof this.redis.get !== 'function') return { now };
+    const raw = await this.redis.get(this.rateLimitPrefix + key);
+    if (raw == null) return { now };
+    const [tokens, updatedAt, expiresAt] = raw.split(',').map(Number);
+    if (
+      tokens === undefined ||
+      updatedAt === undefined ||
+      expiresAt === undefined ||
+      Number.isNaN(tokens) ||
+      Number.isNaN(updatedAt) ||
+      Number.isNaN(expiresAt)
+    ) {
+      return { now };
+    }
+    if (expiresAt <= now) return { now };
+    return { tokens, updatedAt, now };
   }
 
   async resetRateLimit(key: string): Promise<void> {

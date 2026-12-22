@@ -129,11 +129,9 @@ local z = KEYS[1]
 local now = tonumber(ARGV[1])
 local limit = tonumber(ARGV[2])
 local lease = tonumber(ARGV[3])
-redis.call('ZREMRANGEBYSCORE', z, '-inf', now)
-local n = redis.call('ZCARD', z)
+local n = redis.call('ZCOUNT', z, '(' .. now, '+inf')
 if n < limit then
   redis.call('ZADD', z, now + lease, ARGV[4])
-  redis.call('PEXPIRE', z, lease)
   return {1, n + 1}
 end
 return {0, n}
@@ -162,16 +160,16 @@ local rate = tonumber(ARGV[2])
 local capacity = tonumber(ARGV[3])
 local cost = tonumber(ARGV[4])
 local ttl = tonumber(ARGV[5])
-local function str(x)
-  local t = type(x)
-  if t == 'string' or t == 'number' then return tostring(x) end
-  return nil
+local raw = redis.call('GET', h)
+local tokens = nil
+local updated = nil
+local expires = nil
+if raw then
+  local t, u, e = string.match(raw, '^([^,]+),([^,]+),([^,]+)$')
+  tokens = tonumber(t)
+  updated = tonumber(u)
+  expires = tonumber(e)
 end
-
-local v = redis.call('HMGET', h, 'tokens', 'updatedAt', 'expiresAt')
-local tokens = tonumber(str(v[1]))
-local updated = tonumber(str(v[2]))
-local expires = tonumber(str(v[3]))
 if tokens == nil or updated == nil or (expires ~= nil and expires <= now) then
   tokens = capacity
 else
@@ -188,7 +186,7 @@ else
   retry = math.ceil((cost - tokens) / rate - 1e-9)
   if retry < 1 then retry = 1 end
 end
-redis.call('HSET', h, 'tokens', string.format('%.17g', tokens), 'updatedAt', now, 'expiresAt', now + ttl)
-redis.call('PEXPIRE', h, ttl)
+local payload = string.format('%.17g,%.17g,%.17g', tokens, now, now + ttl)
+redis.call('SET', h, payload, 'PX', ttl)
 return {allowed, string.format('%.17g', tokens), string.format('%d', retry)}
 `;
