@@ -1,5 +1,11 @@
 # @adonis-agora/resilience
 
+## 1.1.2
+
+### Patch Changes
+
+- [#257](https://github.com/DavideCarvalho/adonis-agora-resilience/pull/257) [`3534210`](https://github.com/DavideCarvalho/adonis-agora-resilience/commit/3534210e596afd7204d7e47a7da93c636688faf9) Thanks [@DavideCarvalho](https://github.com/DavideCarvalho)! - perf: cut Redis commands per call (circuit breaker 8 → 2 on the healthy path, rate limiter 6 → 4, bulkhead 7 → 6), wake in-process bulkhead waiters immediately on release, and trim in-memory store overhead.
+
 ## 1.1.1
 
 ### Patch Changes
