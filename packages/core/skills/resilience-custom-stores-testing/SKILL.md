@@ -101,8 +101,9 @@ transactions on SQLite. Both coordinate the half-open probe atomically, so
 exactly one instance probes a recovering dependency.
 Locking happens only on transitions, failures and probe outcomes: on a healthy
 closed circuit neither store writes (SQL `admit` is a plain read and a clean
-success a no-match conditional `UPDATE`; the Redis record script skips the
-`HSET`), so a key that has never failed has no row/hash and reads as closed.
+success a no-match conditional `UPDATE`; on Redis, `admit` reports a closed,
+failure-free circuit as `clean` and the breaker skips the no-op `record()` call
+entirely), so a key that has never failed has no row/hash and reads as closed.
 
 Source: `docs/stores.mdx § "Distributed stores"`.
 
