@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import { type Clock, systemClock } from '../clock.js';
 import { type BucketState, bucketTtlMs, consumeTokens } from '../limits/token_bucket.js';
 import type {
@@ -39,6 +38,9 @@ export interface InMemoryResilienceStoreOptions {
   ttlMs?: number;
 }
 
+/** Lease ids only need to be unique inside this store; a counter beats a UUID per call. */
+let nextLeaseId = 0;
+
 interface StoredCircuit {
   state: CircuitState;
   touchedAt: number;
@@ -76,12 +78,17 @@ export class InMemoryResilienceStore implements ResilienceStore, BulkheadStore, 
     const existing = this.map.get(key);
     if (existing) {
       const expired = this.ttlMs !== undefined && now - existing.touchedAt > this.ttlMs;
-      this.map.delete(key);
       if (!expired) {
         existing.touchedAt = now;
-        this.map.set(key, existing); // re-insert last = most-recently-used
+        // Only the bounded store needs LRU order; re-inserting every touch is wasted work
+        // when nothing can ever be evicted.
+        if (this.maxEntries !== undefined) {
+          this.map.delete(key);
+          this.map.set(key, existing); // re-insert last = most-recently-used
+        }
         return existing.state;
       }
+      this.map.delete(key);
     }
     const state = { ...INITIAL_CIRCUIT_STATE };
     this.map.set(key, { state, touchedAt: now });
@@ -92,8 +99,13 @@ export class InMemoryResilienceStore implements ResilienceStore, BulkheadStore, 
   /** Write a key's state back, refreshing its LRU position and evicting the oldest entry/entries
    *  if that pushes the store past `maxEntries`. */
   private setState(key: string, state: CircuitState): void {
+    const touchedAt = this.clock.now();
+    if (this.maxEntries === undefined) {
+      this.map.set(key, { state, touchedAt });
+      return;
+    }
     this.map.delete(key);
-    this.map.set(key, { state, touchedAt: this.clock.now() });
+    this.map.set(key, { state, touchedAt });
     this.evictIfNeeded();
   }
 
@@ -164,7 +176,7 @@ export class InMemoryResilienceStore implements ResilienceStore, BulkheadStore, 
   async acquireBulkhead(key: string, cfg: BulkheadConfig): Promise<BulkheadAdmission> {
     const leases = this.liveLeases(key) ?? new Map<string, number>();
     if (leases.size >= cfg.limit) return { acquired: false, active: leases.size };
-    const leaseId = randomUUID();
+    const leaseId = `l${++nextLeaseId}`;
     leases.set(leaseId, this.clock.now() + cfg.leaseMs);
     this.bulkheads.set(key, leases);
     return { acquired: true, leaseId, active: leases.size };

@@ -32,6 +32,8 @@ import {
 export interface RedisLike {
   defineCommand(name: string, definition: { numberOfKeys: number; lua: string }): void;
   hmget(key: string, ...fields: string[]): Promise<(string | null)[]>;
+  /** Optional: a plain `ZREM`, used to release a bulkhead slot without a Lua round trip. */
+  zrem?(key: string, ...members: string[]): Promise<number>;
   del(key: string): Promise<unknown>;
   /** Optional: `SCAN`, used to list keys. Without it the store cannot enumerate its keys. */
   scan?(cursor: string | number, ...args: (string | number)[]): Promise<[string, string[]]>;
@@ -39,7 +41,12 @@ export interface RedisLike {
 
 /** {@link RedisLike} augmented with the two Lua commands we register via `defineCommand`. */
 interface WithCommands extends RedisLike {
-  cbAdmit(key: string, now: number, max: number, ttlMs: number): Promise<[number, number, string]>;
+  cbAdmit(
+    key: string,
+    now: number,
+    max: number,
+    ttlMs: number,
+  ): Promise<[number, number, string, number?]>;
   cbRecord(
     key: string,
     ok: number,
@@ -117,6 +124,8 @@ export class RedisResilienceStore implements ResilienceStore, BulkheadStore, Rat
   private readonly clock: Clock;
   private readonly prefix: string;
   private readonly ttlMs: number;
+  /** In-process listeners woken when a bulkhead slot is released here (queued waiters). */
+  private readonly releaseListeners = new Map<string, Set<() => void>>();
 
   constructor(redis: RedisLike, opts: RedisResilienceStoreOptions = {}) {
     this.redis = redis as WithCommands;
@@ -140,13 +149,18 @@ export class RedisResilienceStore implements ResilienceStore, BulkheadStore, Rat
 
   async admit(key: string, cfg: BreakerConfig): Promise<Admission> {
     const max = cfg.halfOpenMax ?? 1;
-    const [allow, probe, status] = await this.redis.cbAdmit(
+    const [allow, probe, status, clean] = await this.redis.cbAdmit(
       this.k(key),
       this.clock.now(),
       max,
       this.ttlMs,
     );
-    return { allow: allow === 1, probe: probe === 1, status: status as CircuitStatus };
+    return {
+      allow: allow === 1,
+      probe: probe === 1,
+      status: status as CircuitStatus,
+      ...(allow === 1 && clean === 1 ? { clean: true } : {}),
+    };
   }
 
   async record(
@@ -203,7 +217,29 @@ export class RedisResilienceStore implements ResilienceStore, BulkheadStore, Rat
   }
 
   async releaseBulkhead(key: string, leaseId: string): Promise<void> {
-    await this.redis.rlBulkheadRelease(this.bulkheadPrefix + key, leaseId);
+    if (typeof this.redis.zrem === 'function') {
+      await this.redis.zrem(this.bulkheadPrefix + key, leaseId);
+    } else {
+      await this.redis.rlBulkheadRelease(this.bulkheadPrefix + key, leaseId);
+    }
+    this.#notifyReleased(key);
+  }
+
+  onBulkheadRelease(key: string, listener: () => void): () => void {
+    let set = this.releaseListeners.get(key);
+    if (!set) {
+      set = new Set();
+      this.releaseListeners.set(key, set);
+    }
+    set.add(listener);
+    return () => {
+      set.delete(listener);
+      if (set.size === 0) this.releaseListeners.delete(key);
+    };
+  }
+
+  #notifyReleased(key: string): void {
+    for (const listener of [...(this.releaseListeners.get(key) ?? [])]) listener();
   }
 
   async bulkheadSnapshot(key: string): Promise<BulkheadSnapshot> {
@@ -213,6 +249,7 @@ export class RedisResilienceStore implements ResilienceStore, BulkheadStore, Rat
 
   async resetBulkhead(key: string): Promise<void> {
     await this.redis.del(this.bulkheadPrefix + key);
+    this.#notifyReleased(key);
   }
 
   /** Bulkheads with at least one live slot (a set whose slots all expired is left out). */

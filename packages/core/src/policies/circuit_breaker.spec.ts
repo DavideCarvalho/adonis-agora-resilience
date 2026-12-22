@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { InMemoryResilienceStore } from '../breaker/in_memory_store';
+import type { ResilienceStore } from '../breaker/store';
 import { FakeClock } from '../clock';
 import { BrokenCircuitError } from '../errors';
 import { circuitBreaker } from './circuit_breaker';
@@ -50,5 +51,24 @@ describe('circuitBreaker', () => {
     expect(types).toContain('short-circuited');
     expect(types).toContain('circuit-half-open');
     expect(types).toContain('circuit-closed');
+  });
+
+  it('skips record() on success when the store reports a clean closed circuit', async () => {
+    const inner = new InMemoryResilienceStore(new FakeClock());
+    const record = vi.fn(inner.record.bind(inner));
+    const store: ResilienceStore = {
+      admit: async () => ({ allow: true, probe: false, status: 'closed', clean: true }),
+      record,
+      snapshot: inner.snapshot.bind(inner),
+      reset: inner.reset.bind(inner),
+    };
+    const p = circuitBreaker({ key: 'k', store, threshold: 3, cooldownMs: 1000 });
+    await expect(p.execute(async () => 'ok')).resolves.toBe('ok');
+    expect(record).not.toHaveBeenCalled();
+
+    // A store that does not set the hint still records every outcome.
+    const dirty = circuitBreaker({ key: 'k', store: inner, threshold: 3, cooldownMs: 1000 });
+    await dirty.execute(async () => 'ok');
+    expect((await inner.snapshot('k')).failures).toBe(0);
   });
 });

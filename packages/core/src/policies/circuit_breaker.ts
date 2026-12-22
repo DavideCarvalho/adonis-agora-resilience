@@ -42,7 +42,11 @@ export function circuitBreaker(opts: CircuitBreakerOptions): Policy {
       }
       try {
         const result = await op({ signal: parent.signal, attempt: parent.attempt });
-        const status = await store.record(opts.key, cfg, true, admission.probe);
+        // A clean closed circuit (no failures, no cooldown) has nothing to write on success: the
+        // store's record() would leave it untouched. Skip the round trip when the store says so.
+        const status = admission.clean
+          ? 'closed'
+          : await store.record(opts.key, cfg, true, admission.probe);
         if (status === 'closed' && admission.probe)
           onEvent({ type: 'circuit-closed', key: opts.key });
         return result;

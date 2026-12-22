@@ -2,6 +2,7 @@ import type { Redis } from 'ioredis';
 import { describe, expect, it, vi } from 'vitest';
 import type { BreakerConfig } from '../src/index.js';
 import { type Clock, FakeClock, RedisResilienceStore, redisResilienceStore } from '../src/index.js';
+import { bulkhead } from '../src/policies/bulkhead.js';
 import type { RedisLike } from '../src/stores/redis.js';
 import { makeMockRedis } from './redis-helpers.js';
 
@@ -161,5 +162,59 @@ describe('RedisResilienceStore (ioredis-mock)', () => {
     c2.advance(1000);
     await s2.admit('k', cfg);
     expect(await s2.record('k', cfg, false, true)).toBe('open');
+  });
+
+  it('reports a clean admission only for a closed, failure-free circuit', async () => {
+    const store = redisResilienceStore(makeMockRedis(), { clock: new FakeClock() });
+    expect(await store.admit('k', cfg)).toMatchObject({ allow: true, clean: true });
+    await store.record('k', cfg, false, false);
+    expect((await store.admit('k', cfg)).clean).toBeUndefined();
+    await store.record('k', cfg, true, false);
+    expect((await store.admit('k', cfg)).clean).toBe(true);
+  });
+
+  it('releases a bulkhead slot with a plain ZREM and wakes in-process waiters', async () => {
+    const redis = makeMockRedis();
+    const store = redisResilienceStore(redis, { clock: new FakeClock() });
+    const zrem = vi.spyOn(
+      redis as unknown as { zrem: (...a: string[]) => Promise<number> },
+      'zrem',
+    );
+    const admission = await store.acquireBulkhead('b', { limit: 1, leaseMs: 60_000 });
+    expect(admission.acquired).toBe(true);
+    const released = vi.fn();
+    const unsubscribe = store.onBulkheadRelease!('b', released);
+    await store.releaseBulkhead('b', admission.leaseId!);
+    expect(zrem).toHaveBeenCalledWith('agora:resilience:bulkhead:b', admission.leaseId);
+    expect(released).toHaveBeenCalledTimes(1);
+    unsubscribe();
+    await store.releaseBulkhead('b', admission.leaseId!);
+    expect(released).toHaveBeenCalledTimes(1);
+    expect((await store.bulkheadSnapshot('b')).active).toBe(0);
+  });
+
+  it('wakes a queued waiter on an in-process release without polling', async () => {
+    const store = redisResilienceStore(makeMockRedis());
+    const policy = bulkhead({
+      key: 'b',
+      store,
+      limit: 1,
+      queue: 1,
+      queueTimeoutMs: 2000,
+      pollMs: 10_000,
+      leaseMs: 60_000,
+    });
+    const order: string[] = [];
+    const holder = policy.execute(async () => {
+      order.push('holder-start');
+      await new Promise((r) => setTimeout(r, 20));
+      order.push('holder-end');
+    });
+    await new Promise((r) => setTimeout(r, 5));
+    const waiter = policy.execute(async () => {
+      order.push('waiter');
+    });
+    await Promise.all([holder, waiter]);
+    expect(order).toEqual(['holder-start', 'holder-end', 'waiter']);
   });
 });

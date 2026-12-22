@@ -28,10 +28,17 @@ local function touch()
   if ttl > 0 then redis.call('PEXPIRE', h, ttl) end
 end
 
-local status = redis.call('HGET', h, 'status')
-if status == false then status = 'closed' end
-local openUntil = tonumber(redis.call('HGET', h, 'openUntil') or '0')
-local probes = tonumber(redis.call('HGET', h, 'probes') or '0')
+local function str(x)
+  local t = type(x)
+  if t == 'string' or t == 'number' then return tostring(x) end
+  return nil
+end
+
+local v = redis.call('HMGET', h, 'status', 'failures', 'openUntil', 'probes')
+local status = str(v[1]) or 'closed'
+local failures = tonumber(str(v[2])) or 0
+local openUntil = tonumber(str(v[3])) or 0
+local probes = tonumber(str(v[4])) or 0
 
 if status == 'open' and now >= openUntil then
   status = 'half-open'
@@ -41,17 +48,19 @@ if status == 'open' and now >= openUntil then
 end
 
 if status == 'closed' then
-  return {1, 0, 'closed'}
+  local clean = 0
+  if failures == 0 and openUntil == 0 then clean = 1 end
+  return {1, 0, 'closed', clean}
 end
 if status == 'open' then
-  return {0, 0, 'open'}
+  return {0, 0, 'open', 0}
 end
 if probes < max then
   redis.call('HINCRBY', h, 'probes', 1)
   touch()
-  return {1, 1, 'half-open'}
+  return {1, 1, 'half-open', 0}
 end
-return {0, 0, 'half-open'}
+return {0, 0, 'half-open', 0}
 `;
 
 /**
@@ -72,16 +81,22 @@ local function touch()
   if ttl > 0 then redis.call('PEXPIRE', h, ttl) end
 end
 
-if probe then
-  local p = tonumber(redis.call('HGET', h, 'probes') or '0')
-  if p > 0 then redis.call('HINCRBY', h, 'probes', -1) end
+local function str(x)
+  local t = type(x)
+  if t == 'string' or t == 'number' then return tostring(x) end
+  return nil
 end
 
+local v = redis.call('HMGET', h, 'status', 'failures', 'openUntil', 'probes')
+local status = str(v[1]) or 'closed'
+local failures = tonumber(str(v[2])) or 0
+local openUntil = tonumber(str(v[3])) or 0
+local probes = tonumber(str(v[4])) or 0
+
+if probe and probes > 0 then redis.call('HINCRBY', h, 'probes', -1) end
+
 if ok then
-  local current = redis.call('HGET', h, 'status')
-  local clean = (current == false or current == 'closed')
-    and tonumber(redis.call('HGET', h, 'failures') or '0') == 0
-    and tonumber(redis.call('HGET', h, 'openUntil') or '0') == 0
+  local clean = (status == 'closed') and failures == 0 and openUntil == 0
   if not clean then
     redis.call('HSET', h, 'status', 'closed', 'failures', 0, 'openUntil', 0)
     touch()
@@ -89,16 +104,13 @@ if ok then
   return 'closed'
 end
 
-local status = redis.call('HGET', h, 'status')
-if status == false then status = 'closed' end
-
 if probe or status == 'half-open' then
   redis.call('HSET', h, 'status', 'open', 'openUntil', now + cooldownMs)
   touch()
   return 'open'
 end
 
-local failures = redis.call('HINCRBY', h, 'failures', 1)
+failures = redis.call('HINCRBY', h, 'failures', 1)
 if failures >= threshold then
   redis.call('HSET', h, 'status', 'open', 'openUntil', now + cooldownMs)
   touch()
@@ -150,9 +162,16 @@ local rate = tonumber(ARGV[2])
 local capacity = tonumber(ARGV[3])
 local cost = tonumber(ARGV[4])
 local ttl = tonumber(ARGV[5])
-local tokens = tonumber(redis.call('HGET', h, 'tokens'))
-local updated = tonumber(redis.call('HGET', h, 'updatedAt'))
-local expires = tonumber(redis.call('HGET', h, 'expiresAt'))
+local function str(x)
+  local t = type(x)
+  if t == 'string' or t == 'number' then return tostring(x) end
+  return nil
+end
+
+local v = redis.call('HMGET', h, 'tokens', 'updatedAt', 'expiresAt')
+local tokens = tonumber(str(v[1]))
+local updated = tonumber(str(v[2]))
+local expires = tonumber(str(v[3]))
 if tokens == nil or updated == nil or (expires ~= nil and expires <= now) then
   tokens = capacity
 else
