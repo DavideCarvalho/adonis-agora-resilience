@@ -20,6 +20,8 @@ runIntegrationSuite({
         user: credentials?.user ?? decodeURIComponent(u.username),
         password: credentials?.password ?? decodeURIComponent(u.password),
         database: database(),
+        // mysql2 >= 3.26 asks for this to log in without TLS; the server is a local throwaway container.
+        allowPublicKeyRetrieval: true,
       },
     });
   },
